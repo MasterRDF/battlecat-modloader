@@ -24,15 +24,21 @@ loads it, and it forwards every real `version.dll` call. On the side it:
 | `server/` | The kit for server owners: mod lists served at `/modloader/`, the installer for a BattleCat-Server, publishing, and merging mods' server data. Start with [`server/GUIDE.md`](server/GUIDE.md). |
 | `tests/` | `mods_window_test`: shows the Mods window beside a stand-in launcher and takes pictures. `sync/`: the download and sync code run outside the game against a server. |
 
-## Building
-
-You need Visual Studio with "Desktop development with C++". Run `build.bat`; the result is `build\version.dll`. To
-build the tests, run `tests\build_mods_window_test.bat` and `tests\sync\build_test.bat`.
-
 ## Installing
 
-Copy `version.dll` into the game folder, next to `XDefiant.exe` and `BattleCatLauncher.exe`, then start the game from
-the BattleCat launcher. The log is `logs\modloader.log` in the game folder.
+1. Download `version.dll` from the [Releases page](https://github.com/MasterRDF/battlecat-modloader/releases).
+2. Put it in the game folder, next to `XDefiant.exe` and `BattleCatLauncher.exe`.
+3. Start the game from the BattleCat launcher.
+
+The log is `logs\modloader.log` in the game folder.
+
+## The source
+
+This repository holds the loader's full source, so that anyone can check what it does. Players don't need it: the
+release is ready to use.
+
+If you want to build it yourself anyway, you need Visual Studio with "Desktop development with C++". Run
+`build.bat`; the result is `build\version.dll`.
 
 ## Licence
 

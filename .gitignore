@@ -1,0 +1,18 @@
+# Build output
+build/
+obj/
+*.obj
+*.exe
+*.lib
+*.exp
+*.pdb
+
+# Test runs
+tests/sync/mods/
+tests/sync/logs/
+tests/sync/index_r*.txt
+__pycache__/
+
+# Working copies kept beside the sources
+*.before-*
+*_orig.cpp

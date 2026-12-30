@@ -1,0 +1,19 @@
+LIBRARY version
+EXPORTS
+    GetFileVersionInfoA       = ML_GetFileVersionInfoA
+    GetFileVersionInfoByHandle = ML_GetFileVersionInfoByHandle
+    GetFileVersionInfoExA     = ML_GetFileVersionInfoExA
+    GetFileVersionInfoExW     = ML_GetFileVersionInfoExW
+    GetFileVersionInfoSizeA   = ML_GetFileVersionInfoSizeA
+    GetFileVersionInfoSizeExA = ML_GetFileVersionInfoSizeExA
+    GetFileVersionInfoSizeExW = ML_GetFileVersionInfoSizeExW
+    GetFileVersionInfoSizeW   = ML_GetFileVersionInfoSizeW
+    GetFileVersionInfoW       = ML_GetFileVersionInfoW
+    VerFindFileA              = ML_VerFindFileA
+    VerFindFileW              = ML_VerFindFileW
+    VerInstallFileA           = ML_VerInstallFileA
+    VerInstallFileW           = ML_VerInstallFileW
+    VerLanguageNameA          = ML_VerLanguageNameA
+    VerLanguageNameW          = ML_VerLanguageNameW
+    VerQueryValueA            = ML_VerQueryValueA
+    VerQueryValueW            = ML_VerQueryValueW

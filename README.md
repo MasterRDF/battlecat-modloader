@@ -1,4 +1,4 @@
-# XDefiant Mod Loader
+# Unofficial Battlecat Mod Loader
 
 A mod loader for XDefiant on BattleCat servers. It is a `version.dll` that sits next to `XDefiant.exe`. The game
 loads it, and it forwards every real `version.dll` call. On the side it:

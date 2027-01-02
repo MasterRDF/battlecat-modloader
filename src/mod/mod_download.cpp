@@ -1,4 +1,7 @@
 #include "mod/mod_download.h"
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #include <miniz.h>
 #include <miniz_zip.h>

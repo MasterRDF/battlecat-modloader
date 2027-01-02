@@ -1,6 +1,6 @@
 #include "crc/repatch.h"
 #define NOMINMAX
-#include <Windows.h>
+#include <windows.h>
 #include <algorithm>
 
 namespace bc::Crc {

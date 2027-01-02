@@ -1,6 +1,11 @@
+#include <share.h>
 #include "mod/mod_files.h"
-#include <Windows.h>
+#include <windows.h>
+#ifdef _MSC_VER
 #include <intrin.h>
+#else
+#define _ReturnAddress() __builtin_return_address(0)
+#endif
 #include <algorithm>
 #include <array>
 #include <atomic>

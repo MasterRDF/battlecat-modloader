@@ -1,9 +1,12 @@
 #include "mod/mod_download.h"
-#include <Windows.h>
+#include <windows.h>
+#include <miniz.h>
+#include <miniz_zip.h>
 #include <winhttp.h>
 #include <bcrypt.h>
 #include <cstdio>
 #include <cstring>
+#include <cwctype>
 #include <filesystem>
 #include <algorithm>
 #include <fstream>
@@ -42,8 +45,7 @@ enum class Failure {
     CannotCreate,   // the pack file could not be made in the game folder (code: Windows error)
     CannotWrite,    // writing it failed half way (code: Windows error)
     Dropped,        // the connection broke, or ended early (got of expected bytes; code: Windows error, 0 if it just ended)
-    NoTar,          // tar.exe could not be started (code: Windows error)
-    Unpack,         // tar.exe failed (code: its exit code; note: its own first complaint)
+    Unpack,         // archive could not be read or an entry could not be written
 };
 
 struct Problem {
@@ -404,100 +406,344 @@ std::filesystem::path GameDirectory() {
     return std::filesystem::path(exe).parent_path();
 }
 
-// Unpacks a pack into the mods folder with Windows' own tar.exe. What tar complains about goes to a file, and from
-// there into the log and the error panel: "disk full" and "access denied" need different advice.
+struct ZipOutput {
+    HANDLE file = INVALID_HANDLE_VALUE;
+    bool failed = false;
+};
+
+// Reject Windows path aliases and existing junctions/symlinks beneath the extraction root.
+bool SafeArchiveTarget(const std::filesystem::path& root, const std::filesystem::path& relative) {
+    auto current = root;
+    for (const auto& part : relative) {
+        const std::wstring name = part.wstring();
+        if (name.empty() || name == L"." || name == L".." || name.back() == L'.' || name.back() == L' ') return false;
+        current /= part;
+        const DWORD attributes = GetFileAttributesW(current.c_str());
+        if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+    }
+    return true;
+}
+
+size_t WriteZipEntry(void* opaque, mz_uint64 offset, const void* data, size_t size) {
+    auto& output = *static_cast<ZipOutput*>(opaque);
+    LARGE_INTEGER position{};
+    position.QuadPart = static_cast<LONGLONG>(offset);
+    if (!SetFilePointerEx(output.file, position, nullptr, FILE_BEGIN)) { output.failed = true; return 0; }
+    const auto* bytes = static_cast<const BYTE*>(data);
+    size_t written = 0;
+    while (written < size) {
+        DWORD count = 0;
+        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(size - written, MAXDWORD));
+        if (!WriteFile(output.file, bytes + written, chunk, &count, nullptr) || count == 0) { output.failed = true; return written; }
+        written += count;
+    }
+    return written;
+}
+
+class GzipReader {
+public:
+    explicit GzipReader(const std::filesystem::path& path) : file_(_wfopen(path.c_str(), L"rb")) {}
+    ~GzipReader() {
+        if (initialized_) mz_inflateEnd(&stream_);
+        if (file_) fclose(file_);
+    }
+
+    bool Open() {
+        if (!file_) return Fail("could not open gzip archive");
+        BYTE header[10];
+        if (!RawRead(header, sizeof(header)) || header[0] != 0x1f || header[1] != 0x8b || header[2] != 8 || (header[3] & 0xe0))
+            return Fail("invalid gzip header");
+        const BYTE flags = header[3];
+        if (flags & 4) {
+            BYTE lengthBytes[2];
+            if (!RawRead(lengthBytes, 2) || !SkipRaw(lengthBytes[0] | (lengthBytes[1] << 8))) return Fail("invalid gzip extra field");
+        }
+        if ((flags & 8) && !SkipString()) return Fail("invalid gzip filename");
+        if ((flags & 16) && !SkipString()) return Fail("invalid gzip comment");
+        if ((flags & 2) && !SkipRaw(2)) return Fail("invalid gzip header checksum");
+        stream_ = {};
+        if (mz_inflateInit2(&stream_, -MZ_DEFAULT_WINDOW_BITS) != MZ_OK) return Fail("could not initialize gzip decoder");
+        initialized_ = true;
+        crc_ = MZ_CRC32_INIT;
+        return true;
+    }
+
+    size_t Read(void* destination, size_t size) {
+        auto* out = static_cast<BYTE*>(destination);
+        size_t copied = 0;
+        while (copied < size) {
+            if (ready_ < produced_) {
+                const size_t amount = std::min(size - copied, produced_ - ready_);
+                memcpy(out + copied, buffer_ + ready_, amount);
+                ready_ += amount;
+                copied += amount;
+                continue;
+            }
+            if (ended_ || failed_) break;
+            if (stream_.avail_in == 0) {
+                const size_t count = fread(input_, 1, sizeof(input_), file_);
+                if (count == 0) { Fail("truncated gzip data"); break; }
+                stream_.next_in = input_;
+                stream_.avail_in = static_cast<unsigned int>(count);
+            }
+            stream_.next_out = buffer_;
+            stream_.avail_out = sizeof(buffer_);
+            const int status = mz_inflate(&stream_, MZ_NO_FLUSH);
+            produced_ = sizeof(buffer_) - stream_.avail_out;
+            ready_ = 0;
+            if (produced_) {
+                crc_ = mz_crc32(crc_, buffer_, produced_);
+                total_ += static_cast<uint32_t>(produced_);
+            }
+            if (status == MZ_STREAM_END) ended_ = true;
+            else if (status != MZ_OK && status != MZ_BUF_ERROR) { Fail("invalid gzip deflate stream"); break; }
+            else if (produced_ == 0 && stream_.avail_in == 0 && status == MZ_BUF_ERROR) { Fail("truncated gzip data"); break; }
+        }
+        return copied;
+    }
+
+    bool ReadExact(void* destination, size_t size) { return Read(destination, size) == size; }
+
+    bool Finish() {
+        BYTE discard[32768];
+        while (Read(discard, sizeof(discard)) != 0) {}
+        if (failed_ || !ended_) return false;
+        uint32_t expectedCrc = 0, expectedSize = 0;
+        BYTE trailer[8];
+        if (!CompressedRead(trailer, sizeof(trailer))) return Fail("missing gzip trailer");
+        for (int i = 0; i < 4; ++i) { expectedCrc |= static_cast<uint32_t>(trailer[i]) << (i * 8); expectedSize |= static_cast<uint32_t>(trailer[i + 4]) << (i * 8); }
+        if (expectedCrc != crc_ || expectedSize != total_) return Fail("gzip checksum mismatch");
+        return true;
+    }
+
+    const std::string& Error() const { return error_; }
+
+private:
+    bool Fail(const char* message) { if (error_.empty()) error_ = message; failed_ = true; return false; }
+    bool RawRead(void* destination, size_t size) { return fread(destination, 1, size, file_) == size; }
+    bool SkipRaw(size_t size) {
+        BYTE discard[256];
+        while (size) { const size_t count = std::min(size, sizeof(discard)); if (!RawRead(discard, count)) return false; size -= count; }
+        return true;
+    }
+    bool SkipString() { int c; do { c = fgetc(file_); if (c == EOF) return false; } while (c != 0); return true; }
+    bool CompressedRead(void* destination, size_t size) {
+        auto* out = static_cast<BYTE*>(destination);
+        size_t done = 0;
+        while (done < size) {
+            if (stream_.avail_in) {
+                const size_t count = std::min<size_t>(size - done, stream_.avail_in);
+                memcpy(out + done, stream_.next_in, count);
+                stream_.next_in += count;
+                stream_.avail_in -= static_cast<unsigned int>(count);
+                done += count;
+            } else {
+                const size_t count = fread(out + done, 1, size - done, file_);
+                if (!count) return false;
+                done += count;
+            }
+        }
+        return true;
+    }
+
+    FILE* file_ = nullptr;
+    mz_stream stream_{};
+    bool initialized_ = false, ended_ = false, failed_ = false;
+    BYTE input_[65536]{}, buffer_[65536]{};
+    size_t ready_ = 0, produced_ = 0;
+    uint32_t crc_ = 0, total_ = 0;
+    std::string error_;
+};
+
+uint64_t TarNumber(const BYTE* field, size_t size, bool& valid) {
+    if (field[0] & 0x80) {
+        if (field[0] & 0x40) { valid = false; return 0; }
+        uint64_t value = field[0] & 0x3f;
+        for (size_t i = 1; i < size; ++i) value = (value << 8) | field[i];
+        return value;
+    }
+    uint64_t value = 0;
+    bool started = false;
+    for (size_t i = 0; i < size && field[i] != 0; ++i) {
+        if (field[i] == ' ' || field[i] == '\0') continue;
+        if (field[i] < '0' || field[i] > '7') { valid = false; return 0; }
+        started = true;
+        value = value * 8 + field[i] - '0';
+    }
+    return started ? value : 0;
+}
+
+bool ExtractTarGz(const std::filesystem::path& archivePath, const std::filesystem::path& destDir,
+                  Problem& problem, std::vector<std::string>& folders) {
+    GzipReader gzip(archivePath);
+    if (!gzip.Open()) { problem = {Failure::Unpack, 0, 0, 0, gzip.Error()}; return false; }
+    std::error_code ec;
+    std::set<std::string> seen;
+    std::string longName;
+    bool ok = true, sawEnd = false;
+    for (;;) {
+        BYTE header[512];
+        if (!gzip.ReadExact(header, sizeof(header))) { problem.note = "truncated tar header"; ok = false; break; }
+        if (std::all_of(header, header + sizeof(header), [](BYTE b) { return b == 0; })) { sawEnd = true; break; }
+        bool valid = true;
+        const uint64_t size = TarNumber(header + 124, 12, valid);
+        const uint64_t expectedSum = TarNumber(header + 148, 8, valid);
+        uint64_t actualSum = 0;
+        for (size_t i = 0; i < sizeof(header); ++i) actualSum += (i >= 148 && i < 156) ? ' ' : header[i];
+        if (!valid || expectedSum != actualSum || size > UINT64_C(1) << 42) { problem.note = "invalid tar header"; ok = false; break; }
+        std::string name;
+        if (!longName.empty()) { name = std::move(longName); longName.clear(); }
+        else {
+            const auto fieldString = [](const BYTE* field, size_t max) { size_t n = 0; while (n < max && field[n]) ++n; return std::string(reinterpret_cast<const char*>(field), n); };
+            name = fieldString(header, 100);
+            // GNU tar uses this area for different fields, not the POSIX ustar prefix.
+            const std::string prefix = memcmp(header + 257, "ustar\0", 6) == 0 ? fieldString(header + 345, 155) : "";
+            if (!prefix.empty()) name = prefix + "/" + name;
+        }
+        const BYTE type = header[156];
+        if (type == 'L') {
+            if (size > 1024 * 1024) { problem.note = "tar path is too long"; ok = false; break; }
+            std::vector<char> text(static_cast<size_t>(size));
+            if (!gzip.ReadExact(text.data(), text.size())) { problem.note = "truncated tar long name"; ok = false; break; }
+            while (!text.empty() && text.back() == '\0') text.pop_back();
+            longName.assign(text.begin(), text.end());
+            const size_t padding = static_cast<size_t>((512 - size % 512) % 512);
+            BYTE discard[512];
+            if (padding && !gzip.ReadExact(discard, padding)) { problem.note = "truncated tar padding"; ok = false; break; }
+            continue;
+        }
+        std::replace(name.begin(), name.end(), '\\', '/');
+        while (name.compare(0, 2, "./") == 0) name.erase(0, 2);
+        while (!name.empty() && name.back() == '/') name.pop_back();
+        if ((name.empty() || name == ".") && type == '5' && size == 0) continue;
+        if (name.empty() || name[0] == '/' || name.find(':') != std::string::npos) { problem.note = "unsafe tar path"; ok = false; break; }
+        const auto relative = std::filesystem::u8path(name);
+        if (!SafeArchiveTarget(destDir, relative)) { problem.note = "unsafe tar path"; ok = false; break; }
+        const auto target = destDir / relative;
+        if (type == '5') {
+            if (size != 0) { problem.note = "invalid tar directory size"; ok = false; break; }
+            std::filesystem::create_directories(target, ec);
+            if (ec) { problem.note = ec.message(); ok = false; break; }
+        } else if (type == 0 || type == '0') {
+            std::filesystem::create_directories(target.parent_path(), ec);
+            if (ec) { problem.note = ec.message(); ok = false; break; }
+            HANDLE file = CreateFileW(target.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (file == INVALID_HANDLE_VALUE) { problem.note = "Write failed (access denied or path unavailable)"; ok = false; break; }
+            BYTE chunk[65536];
+            uint64_t remaining = size;
+            while (remaining) {
+                const size_t wanted = static_cast<size_t>(std::min<uint64_t>(remaining, sizeof(chunk)));
+                if (!gzip.ReadExact(chunk, wanted)) { problem.note = "truncated tar file data"; ok = false; break; }
+                size_t written = 0;
+                while (written < wanted) {
+                    DWORD count = 0;
+                    if (!WriteFile(file, chunk + written, static_cast<DWORD>(wanted - written), &count, nullptr) || count == 0) { problem.note = "Write failed while extracting tar entry"; ok = false; break; }
+                    written += count;
+                }
+                if (!ok) break;
+                remaining -= wanted;
+            }
+            CloseHandle(file);
+            const size_t padding = static_cast<size_t>((512 - size % 512) % 512);
+            BYTE discard[512];
+            if (ok && padding && !gzip.ReadExact(discard, padding)) { problem.note = "truncated tar padding"; ok = false; }
+            if (!ok) break;
+            const auto slash = name.find('/');
+            if (slash != std::string::npos) {
+                const std::string folder = name.substr(0, slash);
+                if (OwnableName(folder) && seen.insert(Lower(folder)).second) folders.push_back(folder);
+            }
+        } else { problem.note = "unsupported tar entry type"; ok = false; break; }
+    }
+    if (ok && (!sawEnd || !gzip.Finish())) { problem.note = sawEnd ? gzip.Error() : "tar end marker missing"; ok = false; }
+    if (!ok) {
+        problem.kind = Failure::Unpack;
+        Log::Message(Log::Level::Warn, "Download", "tar.gz extraction failed: %s", problem.note.c_str());
+    }
+    return ok;
+}
+
+// Unpacks ZIP entries in-process. This avoids relying on tar.exe (or any other executable) being installed in the
+// Windows environment, which is especially important for Wine/Proton prefixes.
 // `folders` gets the names of the folders the pack put straight under the mods folder.
 bool ExtractZip(const std::filesystem::path& zipPath, const std::filesystem::path& destDir, Problem& problem, std::vector<std::string>& folders) {
     problem = Problem{};
     folders.clear();
     std::error_code ec;
     std::filesystem::create_directories(destDir, ec);
-    // -v: tar names each file it unpacks ("x <path>") in the same place as its complaints, which is how the pack's
-    // folders are known without reading the pack a second time.
-    std::wstring cmd = L"tar.exe -xvf \"" + zipPath.wstring() + L"\" -C \"" + destDir.wstring() + L"\"";
-
-    // tar gets exactly two of this process's handles: nothing to read from, and the file for what it says.
-    const auto complaints = zipPath.parent_path() / L"unpack_errors.txt";
-    SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
-    HANDLE handles[2] = {
-        CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit, OPEN_EXISTING, 0, nullptr),
-        CreateFileW(complaints.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, &inherit, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr),
-    };
-    const bool capture = handles[0] != INVALID_HANDLE_VALUE && handles[1] != INVALID_HANDLE_VALUE;
-
-    STARTUPINFOEXW si{};
-    si.StartupInfo.cb = sizeof(si.StartupInfo);
-    si.StartupInfo.dwFlags = STARTF_USESHOWWINDOW;
-    si.StartupInfo.wShowWindow = SW_HIDE;
-    std::vector<char> attributes;
-    DWORD flags = CREATE_NO_WINDOW;
-    BOOL pass_handles = FALSE;
-    if (capture) {
-        SIZE_T need = 0;
-        InitializeProcThreadAttributeList(nullptr, 1, 0, &need);
-        attributes.resize(need);
-        const auto list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attributes.data());
-        if (need > 0 && InitializeProcThreadAttributeList(list, 1, 0, &need) &&
-            UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles, sizeof(handles), nullptr, nullptr)) {
-            si.lpAttributeList = list;
-            si.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
-            si.StartupInfo.hStdInput = handles[0];
-            si.StartupInfo.hStdOutput = handles[0];
-            si.StartupInfo.hStdError = handles[1];
-            si.StartupInfo.cb = sizeof(si);
-            flags |= EXTENDED_STARTUPINFO_PRESENT;
-            pass_handles = TRUE;
-        }
-    }
-
-    PROCESS_INFORMATION pi{};
-    const BOOL started = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, pass_handles, flags, nullptr, nullptr, &si.StartupInfo, &pi);
-    const DWORD start_error = started ? 0 : GetLastError();
-    if (si.lpAttributeList) DeleteProcThreadAttributeList(si.lpAttributeList);
-    for (const HANDLE handle : handles) {
-        if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
-    }
-    if (!started) {
-        problem = {Failure::NoTar, start_error};
-        Log::Message(Log::Level::Warn, "Download", "Could not start tar.exe for extraction (error %lu)", start_error);
-        std::filesystem::remove(complaints, ec);
+    mz_zip_archive archive{};
+    FILE* zipFile = _wfopen(zipPath.c_str(), L"rb");
+    if (!zipFile || !mz_zip_reader_init_cfile(&archive, zipFile, 0, 0)) {
+        if (zipFile) fclose(zipFile);
+        problem = {Failure::Unpack, 0, 0, 0, "invalid or unreadable ZIP archive"};
+        Log::Message(Log::Level::Warn, "Download", "Could not open ZIP archive");
         return false;
     }
-    // For as long as it takes: a pack is tens of thousands of files. Going on while tar still writes would let the
-    // game start on half of them.
-    WaitForSingleObject(pi.hProcess, INFINITE);
-    DWORD exitCode = 1;
-    GetExitCodeProcess(pi.hProcess, &exitCode);
-    CloseHandle(pi.hProcess);
-    CloseHandle(pi.hThread);
-    if (exitCode != 0) {
-        problem = {Failure::Unpack, exitCode};
-        Log::Message(Log::Level::Warn, "Download", "tar.exe exited with code %u", exitCode);
-    }
-    {
-        std::ifstream in(complaints);
-        std::set<std::string> seen;
-        std::string line;
-        int complaint_lines = 0;
-        while (std::getline(in, line)) {
-            while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
-            if (line.empty()) continue;
-            if (line.compare(0, 2, "x ") == 0) {
-                std::string name = line.substr(2);
-                if (name.compare(0, 2, "./") == 0) name.erase(0, 2);
-                const size_t slash = name.find_first_of("/\\");
-                if (slash == std::string::npos) continue;           // a file straight under mods is nobody's folder
-                name.resize(slash);
-                if (OwnableName(name) && seen.insert(Lower(name)).second) folders.push_back(name);
-            } else if (exitCode != 0 && complaint_lines < 8) {
-                if (problem.note.empty()) problem.note = line;
-                Log::Message(Log::Level::Warn, "Download", "tar: %s", line.c_str());
-                ++complaint_lines;
-            }
+    std::set<std::string> seen;
+    bool ok = true;
+    for (mz_uint i = 0; i < mz_zip_reader_get_num_files(&archive); ++i) {
+        mz_zip_archive_file_stat entry{};
+        if (!mz_zip_reader_file_stat(&archive, i, &entry) || !entry.m_is_supported || entry.m_is_encrypted) {
+            problem.note = "unsupported or damaged ZIP entry";
+            ok = false;
+            break;
+        }
+        if (mz_zip_reader_get_filename(&archive, i, nullptr, 0) >= sizeof(entry.m_filename)) {
+            problem.note = "ZIP entry path is too long";
+            ok = false;
+            break;
+        }
+        std::string name(entry.m_filename);
+        std::replace(name.begin(), name.end(), '\\', '/');
+        while (name.compare(0, 2, "./") == 0) name.erase(0, 2);
+        if (name.empty() || name[0] == '/' || name.find(':') != std::string::npos) { problem.note = "unsafe ZIP path"; ok = false; break; }
+        std::filesystem::path relative = std::filesystem::u8path(name);
+        if (entry.m_is_directory && !name.empty() && name.back() == '/') relative = relative.parent_path();
+        if (!SafeArchiveTarget(destDir, relative)) { problem.note = "unsafe ZIP path"; ok = false; break; }
+        const auto target = destDir / relative;
+        if (entry.m_is_directory) {
+            std::filesystem::create_directories(target, ec);
+            if (ec) { problem.note = ec.message(); ok = false; break; }
+            continue;
+        }
+        std::filesystem::create_directories(target.parent_path(), ec);
+        if (ec) { problem.note = ec.message(); ok = false; break; }
+        ZipOutput output;
+        output.file = CreateFileW(target.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (output.file == INVALID_HANDLE_VALUE || !mz_zip_reader_extract_to_callback(&archive, i, WriteZipEntry, &output, 0) || output.failed) {
+            if (output.file != INVALID_HANDLE_VALUE) CloseHandle(output.file);
+            problem.note = "could not write or verify ZIP entry";
+            ok = false;
+            break;
+        }
+        CloseHandle(output.file);
+        const auto slash = name.find('/');
+        if (slash != std::string::npos) {
+            const std::string folder = name.substr(0, slash);
+            if (OwnableName(folder) && seen.insert(Lower(folder)).second) folders.push_back(folder);
         }
     }
-    std::filesystem::remove(complaints, ec);
-    return exitCode == 0;
+    mz_zip_reader_end(&archive);
+    fclose(zipFile);
+    if (!ok) {
+        problem.kind = Failure::Unpack;
+        Log::Message(Log::Level::Warn, "Download", "ZIP extraction failed: %s", problem.note.c_str());
+    }
+    return ok;
+}
+
+bool ExtractArchive(const std::filesystem::path& archivePath, const std::filesystem::path& destDir,
+                    Problem& problem, std::vector<std::string>& folders) {
+    try {
+        std::wstring name = archivePath.filename().wstring();
+        std::transform(name.begin(), name.end(), name.begin(), [](wchar_t c) { return static_cast<wchar_t>(towlower(c)); });
+        if (name.size() >= 7 && name.compare(name.size() - 7, 7, L".tar.gz") == 0)
+            return ExtractTarGz(archivePath, destDir, problem, folders);
+        return ExtractZip(archivePath, destDir, problem, folders);
+    } catch (const std::filesystem::filesystem_error& error) {
+        problem = {Failure::Unpack, 0, 0, 0, error.what()};
+        return false;
+    }
 }
 
 bool Contains(const std::string& text, const char* part) {
@@ -603,13 +849,6 @@ Explanation Explain(const Problem& problem, const Pack& pack, const std::filesys
             code = "connection closed early";
         }
         break;
-    case Failure::NoTar:
-        out.headline = "Windows' unpacking tool (tar.exe) could not be started.";
-        out.help = "tar.exe is part of Windows 10 (version 1803 and later) and Windows 11. Install the latest Windows updates, and check "
-                   "that your antivirus is not blocking it. Then press Retry.";
-        snprintf(text, sizeof(text), "Windows error %lu", problem.code);
-        code = text;
-        break;
     case Failure::Unpack:
         if ((free_known && free_gb < 0.2) || Contains(problem.note, "space") || Contains(problem.note, "Write failed")) {
             out.headline = "The disk filled up while the mods were being unpacked.";
@@ -622,7 +861,7 @@ Explanation Explain(const Problem& problem, const Pack& pack, const std::filesys
             out.help = "Your antivirus may have blocked the files, or the download was damaged. Press Retry to download and unpack again. "
                        "If it keeps failing, add the game folder to your antivirus's exceptions.";
         }
-        code = problem.note.empty() ? "tar failed" : problem.note;
+        code = problem.note.empty() ? "archive extraction failed" : problem.note;
         if (code.size() > 90) code = code.substr(0, 90) + "...";
         break;
     case Failure::None:
@@ -779,7 +1018,8 @@ bool ParseIndex(const std::string& text, Index& index) {
             char file[260]{};
             int seedRelease = 0, share = 50;
             if (std::sscanf(line.c_str() + 5, "%259s %llu %d %d", file, &index.seedSize, &seedRelease, &share) >= 2 &&
-                file[0] != '.' && std::strpbrk(file, "/\\:") == nullptr) {
+                file[0] != '.' && std::strpbrk(file, "/\\:") == nullptr &&
+                (Lower(file).ends_with(".zip") || Lower(file).ends_with(".tar.gz"))) {
                 index.seedFile = file;
                 index.seedShare = std::clamp(share, 0, 100);
             }
@@ -1158,7 +1398,7 @@ bool TakeSeed(const UrlParts& url, const Index& index, const std::filesystem::pa
             g_progress.SetProgress(-1.0);
             g_progress.SetStatus((index.seedFile + "  \xC2\xB7  unpacking...").c_str());
             std::vector<std::string> folders;
-            if (ExtractZip(archive, modsDir, problem, folders)) {
+            if (ExtractArchive(archive, modsDir, problem, folders)) {
                 std::filesystem::remove(archive, ec);
                 Log::Message(Log::Level::Info, "Sync", "%s unpacked", index.seedFile.c_str());
                 return true;
@@ -1569,7 +1809,7 @@ bool DownloadMods(const char* server_url) {
                 // not stay behind and keep being loaded.
                 for (const auto& name : OwnedFolders(modsDir, pack.name)) std::filesystem::remove_all(modsDir / Widen(name), ec);
                 std::vector<std::string> folders;
-                if (ExtractZip(tempZip, modsDir, problem, folders)) {
+                if (ExtractArchive(tempZip, modsDir, problem, folders)) {
                     std::filesystem::remove(tempZip, ec);
                     RecordFolders(modsDir, pack.name, folders);
                     RecordVersion(modsDir, pack.name, pack.version);

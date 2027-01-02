@@ -1,6 +1,6 @@
 #define NOMINMAX
 #include "mod/mods_window.h"
-#include <Windows.h>
+#include <windows.h>
 #include <winhttp.h>
 #include <dwmapi.h>
 #include <shellapi.h>

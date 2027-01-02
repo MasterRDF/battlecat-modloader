@@ -1,9 +1,17 @@
 #include "crc/memory.h"
+#include "diag/guarded_call.h"
 #include <cstring>
 
 namespace bc::Crc {
 
     namespace {
+
+        struct CopyArgs { void* dest; const void* source; size_t size; };
+        int CopyMemoryGuarded(void* context) {
+            const auto* args = static_cast<CopyArgs*>(context);
+            std::memcpy(args->dest, args->source, args->size);
+            return 1;
+        }
 
         using PNtXfer = LONG(WINAPI*)(HANDLE, PVOID, const PVOID, SIZE_T, PSIZE_T);
         using PNtProtect = LONG(WINAPI*)(HANDLE, PVOID*, PSIZE_T, ULONG, PULONG);
@@ -90,14 +98,8 @@ namespace bc::Crc {
         if (g_zwProtect(reinterpret_cast<HANDLE>(-1), &pageBase, &span, PAGE_EXECUTE_READWRITE, &oldProtect) != 0)
             return false;
 
-        bool ok = false;
-        __try {
-            std::memcpy(reinterpret_cast<void*>(addr), data, len);
-            ok = true;
-        }
-        __except (EXCEPTION_EXECUTE_HANDLER) {
-            ok = false;
-        }
+        CopyArgs args{reinterpret_cast<void*>(addr), data, len};
+        const bool ok = GuardedCall(CopyMemoryGuarded, &args) != 0;
 
         ULONG ignored = 0;
         g_zwProtect(reinterpret_cast<HANDLE>(-1), &pageBase, &span, oldProtect, &ignored);

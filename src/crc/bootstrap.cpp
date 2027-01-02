@@ -1,5 +1,5 @@
 #include "crc/bootstrap.h"
-#include <Windows.h>
+#include <windows.h>
 #include <cstring>
 #include <optional>
 #include <span>

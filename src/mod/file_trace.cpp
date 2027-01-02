@@ -1,5 +1,6 @@
+#include <share.h>
 #include "mod/file_trace.h"
-#include <Windows.h>
+#include <windows.h>
 #include <MinHook.h>
 #include <cstdio>
 #include <mutex>

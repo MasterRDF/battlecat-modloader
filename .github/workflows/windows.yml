@@ -1,0 +1,24 @@
+name: Windows build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build DLL
+        shell: cmd
+        run: build.bat
+      - name: Build sync test
+        shell: cmd
+        run: tests\sync\build_test.bat
+      - name: Run archive tests
+        shell: cmd
+        run: tests\archive\build_test.bat
+      - name: Test structured exception handling
+        shell: cmd
+        run: tests\guarded_call_test.bat

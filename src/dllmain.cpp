@@ -2,7 +2,7 @@
 // Loads as the game's version.dll, forwards all calls to the real one, and runs mod file hooks on the side.
 // GPL-3.0 (CRC, hook and memory infrastructure from BattleCat-Client, used under its licence).
 
-#include <Windows.h>
+#include <windows.h>
 #include <cstdio>
 #include "crc/bootstrap.h"
 #include "diag/crash_trace.h"

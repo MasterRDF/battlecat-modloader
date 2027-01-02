@@ -4,7 +4,7 @@
 #include <cstdio>
 #include <string>
 #include <vector>
-#include <Windows.h>
+#include <windows.h>
 #include "log/logger.h"
 #include "mod/mod_download.h"
 #include "mod/mod_files.h"

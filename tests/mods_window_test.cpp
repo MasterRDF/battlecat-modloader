@@ -1,7 +1,7 @@
 // Shows the Mods window beside a stand-in for the launcher's window, takes pictures of it and clicks it, for a check
 // without the launcher. mods_window_test <settings.json> <mods folder> <out prefix>
 // Pictures: <prefix>1.png as it comes up, 2 after a click on the first row, 3 after typing a filter, 4 after ALL OFF.
-#include <Windows.h>
+#include <windows.h>
 #include <gdiplus.h>
 #include <cstdio>
 #include <string>

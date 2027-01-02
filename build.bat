@@ -15,7 +15,7 @@ if errorlevel 1 (echo Failed to set up x64 build environment. & goto failed)
 if not exist "build\ml" mkdir "build\ml"
 if not exist "build\mh" mkdir "build\mh"
 
-set CFLAGS=/nologo /O2 /std:c++20 /EHsc /W3 /I"src" /I"lib\minhook\include" /D "WIN32" /D "NDEBUG" /D "_WINDOWS" /D "_USRDLL"
+set CFLAGS=/nologo /O2 /std:c++20 /EHsc /W3 /I"src" /I"lib\miniz" /I"lib\minhook\include" /D "WIN32" /D "NDEBUG" /D "_WINDOWS" /D "_USRDLL"
 set MHFLAGS=/nologo /O2 /W3 /I"lib\minhook\include" /I"lib\minhook\src" /D "WIN32" /D "NDEBUG"
 
 echo Compiling modloader sources...
@@ -32,9 +32,14 @@ cl.exe %CFLAGS% /c /Fo"build\ml\\" ^
     src\log\logger.cpp ^
     src\mod\mod_files.cpp ^
     src\mod\mod_download.cpp ^
+    lib\miniz\miniz.c ^
+    lib\miniz\miniz_zip.c ^
+    lib\miniz\miniz_tinfl.c ^
+    lib\miniz\miniz_tdef.c ^
     src\mod\progress_window.cpp ^
     src\mod\mods_window.cpp ^
     src\mod\file_trace.cpp ^
+    src\diag\guarded_call.c ^
     src\diag\crash_trace.cpp
 if errorlevel 1 goto failed
 
